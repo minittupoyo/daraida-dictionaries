@@ -18,6 +18,14 @@ Android向け日本語キーボード「Daraida」に追加できる辞書。
 
 UTF-8のテキストをgzipで圧縮したもの。`#`で始まる行は辞書の情報で、残りは「よみ・単語・コスト」のタブ区切り。コストは小さいほど優先される。
 
+## 更新
+
+毎月15日に、GitHub Actionsが元データを取得し直して新しい版を公開する。語数の推移は[HISTORY.md](HISTORY.md)に記録する。
+
+手元で作る場合は、前回のリリースのファイルを`previous/`に置いて`python3 build.py previous`を実行する。結果は`release/`に出る。
+
+`data/counts.tsv.gz`は、[CC-100日本語](https://huggingface.co/datasets/range3/cc100-ja)と日本語版Wikipediaに各語が現れた回数。更新しないため、新しく「固有名詞・新語」に入るのはこの表にある語に限られる。
+
 ## 出典とライセンス
 
 次のデータから語を選別し、コストを付け直した。辞書全体を[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja)で配布する。

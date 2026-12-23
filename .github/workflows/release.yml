@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  schedule:
+    # 元データの更新(毎月10日ごろまで)の後
+    - cron: "17 3 15 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: release
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TZ: Asia/Tokyo
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the previous release
+        run: gh release download --dir previous --pattern 'daraida-*.txt.gz'
+      - name: Build
+        run: python3 build.py previous
+      # 60日間コミットがないと定期実行が止まるため、履歴の記録を兼ねてコミットする
+      - name: Publish
+        if: hashFiles('release/version') != ''
+        run: |
+          version=$(cat release/version)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add HISTORY.md
+          git commit -m "chore: release $version"
+          git push
+          gh release create "$version" release/daraida-*.txt.gz --target "$(git rev-parse HEAD)" --title "$version" --notes-file release/notes.md
