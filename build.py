@@ -42,12 +42,21 @@ UT_SOURCES = [
 ]
 NOTE = "上記から語を選別し、コストを付け直したもの。全体をCC BY-SAで配布する"
 DICTIONARIES = {
-    "anime": ("アニメ・ゲーム", [*UT_SOURCES, "Wikidata (https://www.wikidata.org/): CC0。語の選別に使用", NOTE]),
+    "anime": ("アニメ・ゲーム", [*UT_SOURCES, "Wikidata (https://www.wikidata.org/): CC0。語の選別と、作品名の略語に使用", NOTE]),
     "general": ("固有名詞・新語", [*UT_SOURCES, NOTE]),
+    "abbreviations": ("略語", ["手作業で作成。CC BY-SAで配布する"]),
 }
 # 語数がこの割合を下回ったら、元データの異常とみなして公開しない
 MIN_RATIO = 0.95
-REQUIRED = {"anime": ["葬送のフリーレン", "推しの子", "竈門炭治郎"], "general": ["Gmail"]}
+REQUIRED = {"anime": ["葬送のフリーレン", "推しの子", "竈門炭治郎"], "general": ["Gmail"], "abbreviations": ["今年もよろしくお願いします"]}
+KANA = re.compile(r"[ぁ-ゖー]+")
+TWO_MORAE = re.compile(r"(?:[^ぁぃぅぇぉゃゅょゎ][ぁぃぅぇぉゃゅょゎ]?){2}")
+ABBREVIATION = re.compile(r"[ぁ-ゖァ-ヶー一-鿿]{2,7}")
+MAX_ABBREVIATED_READINGS = 4
+# 手書きの略語を、言語モデルが好む自然な文より前に出すための差
+SHORT_BONUS = 3000
+# 正式名称を略語より後ろに出すための差
+EXPANSION_COST = 3000
 PLAIN = re.compile(r"[ぁ-ゖァ-ヶー一-鿿・！？]+")
 
 WORKS = {
@@ -85,13 +94,30 @@ def query(prop: str, classes: str, label: str) -> str:
 }}"""
 
 
-def fetch_titles(sparql: str) -> bytes:
-    lines = fetch(SPARQL_URL, {"query": sparql}).decode().splitlines()[1:]
-    # 時間切れになると、途中までの結果の後ろに例外が続く
-    if not lines or not all(line.startswith('"') for line in lines):
-        raise RuntimeError("Wikidataの結果が不完全です")
-    rows = (line.rsplit('"@ja\t', 1) for line in lines)
-    return "".join(f"{name[1:]}\t{links}\n" for name, links in rows).encode()
+def alias_query(classes: str) -> str:
+    """作品名と、その別名の組。"""
+    values = " ".join(f"wd:{c}" for c in classes.split())
+    return f"""SELECT DISTINCT ?name ?alias WHERE {{
+  # 件数の少ない順に絞り込まないと、制限時間に収まらない
+  hint:Query hint:optimizer "None" .
+  VALUES ?class {{ {values} }}
+  ?item wdt:P31 ?class .
+  ?item skos:altLabel ?alias . FILTER(LANG(?alias) = "ja")
+  ?item rdfs:label ?name . FILTER(LANG(?name) = "ja")
+}}"""
+
+
+def fetch_rows(sparql: str) -> bytes:
+    """結果を「文字列\\t値」の行にして返す。"""
+    for attempt in range(ATTEMPTS):
+        lines = fetch(SPARQL_URL, {"query": sparql}).decode().splitlines()[1:]
+        # 時間切れになると、途中までの結果の後ろに例外が続く
+        if lines and all(line.startswith('"') and "\t" in line for line in lines):
+            rows = (line.removesuffix('"@ja').replace('"@ja\t"', "\t").replace('"@ja\t', "\t") for line in lines)
+            return "".join(f"{row[1:]}\n" for row in rows).encode()
+        print(f"retry: incomplete result ({len(lines)} lines)", flush=True)
+        time.sleep(20 * (attempt + 1))
+    raise RuntimeError("Wikidataの結果が不完全です")
 
 
 def download(cache: Path) -> None:
@@ -108,11 +134,15 @@ def download(cache: Path) -> None:
     for name in ("jawiki", "sudachidict", "personal-names", "place-names"):
         url = f"{UT}/mozcdic-ut-{name}/raw/HEAD/mozcdic-ut-{name}.txt.bz2"
         jobs.append((cache / "ut" / f"{name}.txt", lambda url=url: bz2.decompress(fetch(url))))
+    for name, classes in WORKS.items():
+        if name != "character":
+            sparql = alias_query(classes)
+            jobs.append((cache / "aliases" / f"{name}.tsv", lambda sparql=sparql: fetch_rows(sparql)))
     for prop, groups in (("P31", WORKS), ("P106", OCCUPATIONS)):
         for name, classes in groups.items():
             for suffix, label in (("", "rdfs:label"), ("_alias", "skos:altLabel")):
                 sparql = query(prop, classes, label)
-                jobs.append((cache / "wikidata" / f"{name}{suffix}.tsv", lambda sparql=sparql: fetch_titles(sparql)))
+                jobs.append((cache / "wikidata" / f"{name}{suffix}.tsv", lambda sparql=sparql: fetch_rows(sparql)))
     with ThreadPoolExecutor(3) as pool:
         list(pool.map(lambda job: save(*job), jobs))
 
@@ -154,12 +184,83 @@ def title_cost(reading: str, links: int) -> float:
 def build_titles(readings: dict[str, set[str]], titles: dict[str, int], mozc: set[tuple[str, str]]) -> list[tuple]:
     rows = []
     for surface, candidates in readings.items():
-        # 日本語の名前では、全角の記号を使う
-        written = surface.translate(str.maketrans("!?:~", "！？：～")) if JAPANESE.search(surface) else surface
+        written = full_width(surface)
         for reading in candidates:
             if (reading, surface) not in mozc:
                 rows.append((reading, written, round(title_cost(reading, titles[surface]))))
     return rows
+
+
+def abbreviated_readings(alias: str, title: str, reading: str, kanji: dict[str, set[str]]) -> set[str]:
+    """作品名の略語の読みを、正式名称の読みから推定する。略語でなければ空。"""
+    position = 0
+    paths = {("", 0)}
+    for ch in alias:
+        kana = kana_reading(ch)
+        if not KANA.fullmatch(kana):
+            position = title.find(ch, position) + 1
+            if position == 0:
+                return set()
+        options = {kana} if KANA.fullmatch(kana) else kanji.get(ch, set())
+        # 「妹」を「いも」と略すように、漢字の読みは2拍に縮めることがある
+        options = options | {short.group() for option in options if (short := TWO_MORAE.match(option))}
+        found = {(option, reading.find(option, end)) for _, end in paths for option in options}
+        found = {option for option, start in found if start >= 0}
+        if any(len(option) > 1 for option in found):
+            found = {option for option in found if len(option) > 1}
+        paths = {
+            (text + option, reading.find(option, end) + len(option))
+            for text, end in paths for option in found if reading.find(option, end) >= 0
+        }
+    return {text for text, _ in paths if 2 <= len(text) <= 9 and len(text) < len(reading) * 0.7}
+
+
+def build_title_abbreviations(cache: Path, readings: dict[str, set[str]], titles: dict[str, int], mozc: set[tuple[str, str]]) -> list[tuple]:
+    kanji, known = defaultdict(set), defaultdict(set)
+    for surface, candidates in readings.items():
+        known[compact(surface)] |= candidates
+    for reading, surface in mozc:
+        if len(surface) == 1:
+            kanji[surface].add(reading)
+        known[compact(normalize(surface))].add(reading)
+    rows = []
+    pairs = {
+        tuple(map(normalize, line.split("\t")))
+        for path in (cache / "aliases").glob("*.tsv") for line in path.read_text(encoding="utf-8").splitlines()
+    }
+    for title, alias in sorted(pairs):
+        if not ABBREVIATION.fullmatch(alias) or len(alias) > len(title) * 0.6:
+            continue
+        for reading in known.get(compact(title), ()):
+            for short in sorted(abbreviated_readings(alias, title, reading, kanji))[:MAX_ABBREVIATED_READINGS]:
+                cost = round(title_cost(short, titles.get(title, 0)))
+                if (short, alias) not in mozc:
+                    rows.append((short, alias, cost))
+                # 正式名称は略語より後ろに出す
+                rows.append((short, full_width(title), max(cost, 7000) + EXPANSION_COST))
+    return rows
+
+
+def load_abbreviations() -> list[tuple]:
+    rows = []
+    for line in (ROOT / "data/abbreviations.txt").read_text(encoding="utf-8").splitlines():
+        if line.startswith("#"):
+            continue
+        reading, short, expansions = line.split("\t")
+        cost = {1: 9000, 2: 8000}.get(len(reading), 6500)
+        rows.append((reading, short, cost - SHORT_BONUS))
+        rows += ((reading, text, cost + EXPANSION_COST + i * 200) for i, text in enumerate(expansions.split("/")))
+    return sorted(rows)
+
+
+def compact(name: str) -> str:
+    """データによって有無が違う、空白と句点を除く。"""
+    return re.sub(r"[\s。]", "", name)
+
+
+def full_width(name: str) -> str:
+    """日本語の名前では、全角の記号を使う。"""
+    return name.translate(str.maketrans("!?:~", "！？：～")) if JAPANESE.search(name) else name
 
 
 def build(cache: Path) -> dict[str, list[tuple]]:
@@ -200,16 +301,20 @@ def build(cache: Path) -> dict[str, list[tuple]]:
         for reading in candidates:
             rows.append((reading, surface, round(cost)))
     rows += build_titles(title_readings, titles, mozc_pairs)
+    rows += build_title_abbreviations(cache, title_readings, titles, mozc_pairs)
     cheapest = {}
     for row in sorted(rows, key=lambda row: (row[2], row)):
         cheapest.setdefault((row[0], normalize(row[1])), row)
     split = {"anime": [], "general": []}
     for row in sorted(cheapest.values()):
         split["anime" if normalize(row[1]) in titles else "general"].append(row)
+    split["abbreviations"] = load_abbreviations()
     return split
 
 
 def read_release(path: Path) -> tuple[str, list[tuple]]:
+    if not path.exists():
+        return "", []
     version, words = "", []
     for line in gzip.decompress(path.read_bytes()).decode().splitlines():
         if line.startswith("# version: "):
@@ -269,7 +374,7 @@ def main() -> None:
     (ROOT / "release/notes.md").write_text("\n".join(notes) + "\n", encoding="utf-8")
     (ROOT / "release/version").write_text(version, encoding="utf-8")
     with open(ROOT / "HISTORY.md", "a", encoding="utf-8") as f:
-        f.write(f"| {version} | {len(dictionaries['anime']):,} | {len(dictionaries['general']):,} |\n")
+        f.write(f"| {' | '.join([version, *(f'{len(words):,}' for words in dictionaries.values())])} |\n")
     print("\n".join([version, *notes]))
 
 
